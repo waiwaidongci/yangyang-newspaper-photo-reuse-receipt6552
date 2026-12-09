@@ -1,4 +1,5 @@
 """Use structured domain evidence and preserve exact quoted provenance."""
+from ..codec import payload_hash
 from . import releases
 
 
@@ -59,6 +60,74 @@ def compile_answer(query, ranked, reader, channel, hidden, clock):
 
 KINDS = ("license", "credit", "withdrawal")
 CHANNELS = ("regional-print", "commemorative-print")
+
+#: Counter policy for signature confirmations (see DOMAIN.md,
+#: “署名确认方与重复归卷”): a party is the archived memo artifact itself.
+CONFIRMATION_POLICY = {
+    "identity": "memo-record",
+    "duplicate_filing": "same_party",
+    "retry_filing": "no_new_party",
+    "independent_same_byline": "separate_parties",
+    "count_field": "credit_confirmations",
+}
+
+
+def confirmation_identity(row):
+    """Fingerprint of a signature memo's own record.
+
+    The identity covers the normalized memo payload (heading, exact quote,
+    negative/journal/edition binding, windows, box and byline). The cataloging
+    document id, the volume/edition it was filed into and any retry are
+    cataloging provenance and deliberately excluded: two filings of the same
+    memo are the same confirming party.
+    """
+    return payload_hash(row["payload"])
+
+
+def _filing_order(row):
+    # document_revisions.rowid is the first-cataloged order; synthetic rows
+    # (unit calls without the joined rowid) fall back to the document name.
+    return (row.get("revision_rowid", 0), row["document"])
+
+
+def group_confirmations(credit_rows):
+    """Collapse repeated filings of one memo into a single confirmation party.
+
+    Returns ``(canonical_rows, ledger)``. One canonical row per memo identity
+    is kept for the decision and citation dossier; the ledger lists every
+    cataloging document (volume) grouped under that party so the counter can
+    still trace each filing. The canonical representative is the earliest
+    filed copy, so adding a later duplicate volume never replaces the
+    citation a receipt was first issued against.
+    """
+    groups, order = {}, []
+    for row in credit_rows:
+        identity = confirmation_identity(row)
+        if identity not in groups:
+            groups[identity] = []
+            order.append(identity)
+        groups[identity].append(row)
+    canonical, ledger = [], []
+    for identity in order:
+        members = sorted(groups[identity], key=_filing_order)
+        primary = members[0]
+        canonical.append(primary)
+        ledger.append({
+            "memo": identity,
+            "credit": primary["payload"]["credit"],
+            "document": primary["document"],
+            "revision": primary["digest"],
+            "filing_count": len(members),
+            "filings": [{"document": member["document"], "revision": member["digest"]}
+                        for member in members],
+        })
+    return canonical, ledger
+
+
+def confirmation_ledger(ranked):
+    """Ledger of distinct signature parties for the visible ranked evidence."""
+    credit_rows = [row for _, row in ranked if row["payload"]["kind"] == "credit"]
+    return group_confirmations(credit_rows)[1]
 
 
 def _geometry(raw):
@@ -129,7 +198,11 @@ def decide(question, ranked, reader, channel, hidden, clock):
         return result("requested_layout_uncovered", False, area_mm2=area, review_box=suggestion), [row for _, row in available]
     best = min(_preference(row) for row in licenses)
     principal = [row for row in licenses if _preference(row) == best]
-    credit = [row for _, row in ranked if row["payload"]["kind"] == "credit"]
+    # Repeated cataloging of the same memo into another volume (or a retried
+    # filing) is one confirming party; distinct memo artifacts stay separate
+    # even when they print the same byline.
+    credit, _ledger = group_confirmations(
+        [row for _, row in ranked if row["payload"]["kind"] == "credit"])
     sources = principal + credit
     credits = {row["payload"]["credit"] for row in sources}
     if len(credits) != 1:

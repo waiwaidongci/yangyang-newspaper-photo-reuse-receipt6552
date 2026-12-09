@@ -14,13 +14,20 @@ def configure(db):
     db.execute("""CREATE TABLE IF NOT EXISTS saved_questions (
         file TEXT NOT NULL REFERENCES question_files(id), turn INTEGER NOT NULL,
         request TEXT NOT NULL, proof TEXT NOT NULL, edition TEXT, epoch INTEGER NOT NULL,
+        seal TEXT,
         PRIMARY KEY(file,turn)
     )""")
     db.execute("""CREATE TABLE IF NOT EXISTS evidence_copies (
         id TEXT PRIMARY KEY, file TEXT NOT NULL, turn INTEGER NOT NULL,
         status TEXT NOT NULL CHECK(status IN ('pending','issued','withdrawn')), proof TEXT NOT NULL,
+        seal TEXT,
         FOREIGN KEY(file,turn) REFERENCES saved_questions(file,turn)
     )""")
+    # Migrate databases created before the dedup-aware receipt seal existed.
+    for table in ("saved_questions", "evidence_copies"):
+        columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+        if "seal" not in columns:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN seal TEXT")
 
 
 def own_file(db, name, actor):
@@ -47,8 +54,10 @@ def _request(file, question):
 
 
 def _save(db, file, answer, turn):
-    db.execute("INSERT INTO saved_questions VALUES(?,?,?,?,?,?)", (file["id"], turn, encode(answer["query"]),
-               answer["proof"], answer["edition"], answer["profile_epoch"]))
+    db.execute("""INSERT INTO saved_questions(file,turn,request,proof,edition,epoch,seal)
+                 VALUES(?,?,?,?,?,?,?)""",
+              (file["id"], turn, encode(answer["query"]), answer["proof"], answer["edition"],
+               answer["profile_epoch"], answer["seal"]))
     db.execute("UPDATE question_files SET last_turn=? WHERE id=?", (turn, file["id"]))
     return {"file": file["id"], "turn": turn} | answer
 
@@ -94,6 +103,7 @@ def reread(db, data):
     file = own_file(db, data["file"], data["actor"])
     saved, current = _refresh(db, file, data["turn"])
     return {"file": file["id"], "turn": saved["turn"], "changed": saved["proof"] != current["proof"],
+            "seal_changed": saved["seal"] != current["seal"],
             "original_edition": saved["edition"], "original_epoch": saved["epoch"]} | current
 
 
@@ -102,14 +112,19 @@ def prepare(db, data):
     file = own_file(db, data["file"], data["actor"])
     copy = releases.key(data["copy"])
     saved, current = _refresh(db, file, data["turn"])
-    if not current["decision"]["issuable"] or current["proof"] != saved["proof"]:
+    # The receipt is bound to the dedup-aware dossier seal, not the edition
+    # pointer proof: a duplicate filing of an already-known memo must not
+    # force a fresh verified turn.
+    if not current["decision"]["issuable"] or current["seal"] != saved["seal"]:
         raise ServiceError(409, "review_required", "Current evidence needs a fresh verified turn")
     previous = db.execute("SELECT * FROM evidence_copies WHERE id=?", (copy,)).fetchone()
     if previous:
         if (previous["file"], previous["turn"], previous["proof"]) != (file["id"], saved["turn"], saved["proof"]):
             raise ServiceError(409, "copy_conflict", "Copy identifier already reserved")
         return {"copy": copy, "status": previous["status"]}
-    db.execute("INSERT INTO evidence_copies VALUES(?,?,?,'pending',?)", (copy, file["id"], saved["turn"], saved["proof"]))
+    db.execute("""INSERT INTO evidence_copies(id,file,turn,status,proof,seal)
+                 VALUES(?,?,?,'pending',?,?)""",
+               (copy, file["id"], saved["turn"], saved["proof"], current["seal"]))
     return {"copy": copy, "status": "pending"}
 
 
@@ -128,7 +143,11 @@ def issue(db, data):
     if row["status"] == "withdrawn":
         raise ServiceError(410, "copy_withdrawn", "This evidence copy has been withdrawn")
     _, current = _refresh(db, file, row["turn"])
-    if current["proof"] != row["proof"] or not current["decision"]["issuable"]:
+    # Re-check the certified dossier. Adding a duplicate filing of the same
+    # memo changes neither the distinct confirmation parties nor the canonical
+    # evidence, so the old receipt remains valid and returns the same receipt
+    # fingerprint; a real correction or permission change moves the seal.
+    if row["seal"] is None or current["seal"] != row["seal"] or not current["decision"]["issuable"]:
         raise ServiceError(410, "copy_stale", "The evidence proof no longer matches the live edition")
     db.execute("UPDATE evidence_copies SET status='issued' WHERE id=?", (row["id"],))
     return {"copy": row["id"], "status": "issued", "edition": current["edition"], "decision": current["decision"],

@@ -42,7 +42,7 @@ def write(db, shelf, document, digest, payload):
 
 
 def _documents(db, shelf):
-    return db.execute("""SELECT d.* FROM edition_contents c JOIN document_revisions d
+    return db.execute("""SELECT d.*, d.rowid AS revision_rowid FROM edition_contents c JOIN document_revisions d
                          ON d.shelf=c.shelf AND d.document=c.document AND d.digest=c.digest
                          WHERE c.shelf=? AND c.edition=? AND d.starts<=? AND d.until>?
                          ORDER BY c.document""", (shelf["id"], shelf["active"], shelf["clock"], shelf["clock"]))
@@ -97,6 +97,37 @@ def normalize(raw):
             "channel": releases.key(raw["channel"]), "query": decisions.query(raw["query"])}
 
 
+def dossier_seal(request, shelf, reader, decision, citations, confirmations):
+    """Receipt-grade fingerprint of the certified business dossier.
+
+    Unlike ``answer``'s transport ``proof`` this seal is deliberately independent
+    of the active edition pointer/generation and of the reader-bound citation
+    references (which embed the edition label): filing an already-known memo
+    into another volume only adds an alias filing, so the set of distinct memo
+    identities and canonical evidence content is unchanged and an issued
+    receipt stays valid. A substantive correction (withdrawal, changed byline
+    or memo text, license geometry, reader epoch, query) moves the seal.
+    """
+    material = {
+        "shelf": shelf["id"],
+        "actor": reader.actor,
+        "profile_epoch": reader.epoch,
+        "channel": request["channel"],
+        "query": request["query"],
+        "decision": decision,
+        "citations": [
+            {"document": item["document"], "revision": item["revision"],
+             "heading": item["heading"], "quotation": item["quotation"]}
+            for item in citations
+        ],
+        "confirmations": [
+            {"memo": party["memo"], "document": party["document"], "revision": party["revision"]}
+            for party in confirmations
+        ],
+    }
+    return payload_hash(material)
+
+
 def answer(db, raw):
     request = normalize(raw)
     shelf = releases.head(db, request["shelf"])
@@ -105,9 +136,12 @@ def answer(db, raw):
     decision, references = decisions.compile_answer(request["query"], visible, reader, request["channel"],
                                                     excluded, shelf["clock"])
     citations = [citation(record, shelf, reader, request["channel"]) for record in references]
+    confirmations = decisions.confirmation_ledger(visible)
+    seal = dossier_seal(request, shelf, reader, decision, citations, confirmations)
     core = {"edition": shelf["active"], "generation": shelf["generation"], "profile_epoch": reader.epoch,
             "query": request["query"], "channel": request["channel"], "decision": decision, "citations": citations}
-    return core | {"clock": shelf["clock"], "proof": payload_hash(core)}
+    return core | {"clock": shelf["clock"], "proof": payload_hash(core), "seal": seal,
+                   "confirmations": confirmations, "confirmation_policy": decisions.CONFIRMATION_POLICY}
 
 
 def verify(db, data):
